@@ -22,8 +22,9 @@ ESP32 + 脈波センサで心拍を測り、ブラウザに波形と BPM を表�
 
 - ESP32 が Wi-Fi に接続し、Web サーバ（ポート 80）として動作
 - `/` … `data/index.html`（LittleFS に書き込んだUI）を配信
-- `/data` … `{"signal": <生波形>, "bpm": <心拍数>}` を JSON で返す
-- ブラウザ側の JavaScript が `/data` を約 20ms 間隔でポーリングして描画・判定
+- `/data` はブラウザとCore2用のADC波形を返します
+- `/bpm` はCore2用の認証付きエンドポイントです。認証には `Authorization: Bearer <HEARTBEAT_TOKEN>` を使います。新しい拍がないときは測定値が `null` になります
+- 端末間通信とmDNSが使える同じWi-Fi上のブラウザから `http://zazen-heart.local/` を開けます
 
 主要ロジックは [`src/main.cpp`](src/main.cpp)、UI は [`data/index.html`](data/index.html) にあります。
 
@@ -51,6 +52,8 @@ WIFI_PASSWORD=接続先パスワード
 ```
 
 ビルド時に [`load_env.py`](load_env.py) が `.env` を読み、`-D WIFI_SSID=...` としてコンパイル時マクロに注入します（`platformio.ini` の `extra_scripts` 参照）。
+
+Core2と連携する場合は、`.env` の `HEARTBEAT_TOKEN` にCore2の設定と同じ24文字以上のURLセーフなトークンを指定します。IPアドレスは既定でDHCPにより取得します。送信機は接続先IPが変わると `zazen-heart.local` の広告を再開します。
 
 > **固定 IP について**: `src/main.cpp` の `localIP` / `gateway` / `subnet` は接続先ネットワークに合わせて書き換えてください（既定は `192.168.128.250`）。
 

@@ -20,7 +20,7 @@ def load_dotenv(path):
 env_path = os.path.join(env["PROJECT_DIR"], ".env")
 dotenv = load_dotenv(env_path)
 
-for key in ("WIFI_SSID", "WIFI_PASSWORD"):
+for key in ("WIFI_SSID", "WIFI_PASSWORD", "HEARTBEAT_TOKEN"):
     value = dotenv.get(key)
     if value is None:
         print(f"[load_env] warning: {key} is not set in .env")

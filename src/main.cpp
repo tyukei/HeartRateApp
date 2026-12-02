@@ -1,7 +1,9 @@
 #include <Arduino.h> 
+#include <ESPmDNS.h>
 #include <WiFi.h>
 #include <WebServer.h>
 #include <LittleFS.h>
+#include "QualifiedPulse.h"
 
 // Wi-Fi認証情報は .env から build_flags 経由で注入される (load_env.py 参照)
 #ifndef WIFI_SSID
@@ -9,6 +11,9 @@
 #endif
 #ifndef WIFI_PASSWORD
 #define WIFI_PASSWORD "your-wifi-password"
+#endif
+#ifndef HEARTBEAT_TOKEN
+#define HEARTBEAT_TOKEN ""
 #endif
 
 const char* ssid     = WIFI_SSID;
@@ -25,6 +30,49 @@ IPAddress primaryDNS(192, 168, 128, 1);
 
 const int PULSE_PIN = 34;
 WebServer server(80);
+constexpr char MDNS_HOST[] = "zazen-heart";
+constexpr unsigned long MDNS_RETRY_MS = 5000;
+constexpr unsigned long WIFI_RETRY_MS = 10000;
+IPAddress listeningAddress;
+const IPAddress NO_ADDRESS;
+bool mdnsActive = false;
+unsigned long lastMdnsAttempt = 0;
+unsigned long lastWifiAttempt = 0;
+
+void maintainNetwork() {
+  const unsigned long now = millis();
+  const IPAddress address = WiFi.isConnected() ? WiFi.localIP() : NO_ADDRESS;
+  if (address != listeningAddress) {
+    if (mdnsActive) MDNS.end();
+    mdnsActive = false;
+    if (listeningAddress != NO_ADDRESS) server.stop();
+    listeningAddress = address;
+    if (listeningAddress != NO_ADDRESS) {
+      server.begin();
+      lastMdnsAttempt = now - MDNS_RETRY_MS;
+      Serial.print("Wi-Fi IPv4: ");
+      Serial.println(address);
+    }
+  }
+  if (listeningAddress == NO_ADDRESS) {
+    if (now - lastWifiAttempt >= WIFI_RETRY_MS) {
+      lastWifiAttempt = now;
+      WiFi.reconnect();
+    }
+    return;
+  }
+  if (!mdnsActive && now - lastMdnsAttempt >= MDNS_RETRY_MS) {
+    lastMdnsAttempt = now;
+    mdnsActive = MDNS.begin(MDNS_HOST);
+    if (mdnsActive) {
+      MDNS.addService("http", "tcp", 80);
+      Serial.println("mDNS: zazen-heart.local");
+    } else {
+      MDNS.end();
+      Serial.println("mDNS start failed, retrying");
+    }
+  }
+}
 
 // 心拍検出
 // 拍の判定は固定値ではなく直近の振幅から自動で決める(適応しきい値)。
@@ -35,6 +83,10 @@ const int THRESHOLD = 2200;       // 適応前の初期値
 const int MIN_AMPLITUDE = 40;     // これ未満は指が離れている / ノイズとみなす
 const unsigned long MIN_BEAT_INTERVAL = 300;  // ms (= 200BPM 上限)。二度打ち防止
 const int MAX_AMPLITUDE = 800;    // これ超えは指のずれ・接触不良とみなし追従しない
+QualifiedPulse qualifiedPulse(MIN_AMPLITUDE, MAX_AMPLITUDE);
+QualifiedPulse::Reading bridgeReading{QualifiedPulse::Kind::Missing};
+const char* bridgeDecision = "waiting-for-qualified-pulse";
+uint32_t lastBridgeSample = 0;
 const unsigned long ADAPT_WINDOW_MS = 2000;   // この間隔でレンジを再評価
 // 波形をまとめて返すためのバッファ。WAVE_INTERVAL_MS ごとに 1 点記録する。
 // ブラウザが 200ms ごとに取りに来るので 10 点前後たまる。取りこぼし用に余裕を持たせる。
@@ -110,8 +162,9 @@ void reportDiagnostics() {
   if (diagCount == 0) return;
   Serial.printf("[pulse] min=%d max=%d avg=%ld samples=%d high=%d low=%d beats/s=%d bpm=%d\n",
                 diagMin, diagMax, diagSum / diagCount, diagCount, threshHigh, threshLow, beatCount, currentBpm);
-  Serial.printf("[http] req/s=%d avg=%luus maxBatch=%d heap=%u\n",
-                reqCount, reqCount ? reqMicros / reqCount : 0UL, reqMaxBatch, ESP.getFreeHeap());
+  Serial.printf("[http] req/s=%d avg=%luus maxBatch=%d heap=%lu\n",
+                reqCount, reqCount ? reqMicros / reqCount : 0UL, reqMaxBatch,
+                static_cast<unsigned long>(ESP.getFreeHeap()));
   diagMin = 4095; diagMax = 0; diagSum = 0; diagCount = 0; beatCount = 0;
   reqCount = 0; reqMicros = 0; reqMaxBatch = 0;
 }
@@ -138,6 +191,13 @@ void samplePulse() {
   if (signal < sigMin) sigMin = signal;
 
   unsigned long now = millis();
+
+  if (now - lastBridgeSample >= 20) {
+    lastBridgeSample = now;
+    const auto reading = qualifiedPulse.update(raw, now);
+    if (reading.decision) bridgeDecision = reading.decision;
+    if (reading.kind != QualifiedPulse::Kind::None) bridgeReading = reading;
+  }
 
   // 通信とは無関係に波形を記録しておき、リクエスト時にまとめて返す。
   if (now - lastWaveAt >= WAVE_INTERVAL_MS) {
@@ -212,6 +272,25 @@ void handleData() {
   if (sent > reqMaxBatch) reqMaxBatch = sent;
 }
 
+void handleBpm() {
+  server.sendHeader("Cache-Control", "no-store");
+  if (server.header("Authorization") != "Bearer " HEARTBEAT_TOKEN) {
+    server.send(401, "application/json", "{}");
+    return;
+  }
+  const uint32_t ageMs = static_cast<uint32_t>(millis()) - bridgeReading.beatAt;
+  if (bridgeReading.kind != QualifiedPulse::Kind::Valid || ageMs >= 3000) {
+    server.sendHeader("X-Heartbeat-Detector", bridgeDecision);
+    if (bridgeReading.kind == QualifiedPulse::Kind::Valid) server.sendHeader("X-Heartbeat-Expired", "1");
+    server.send(200, "application/json", "{\"version\":2,\"bpm\":null,\"beat\":null,\"ageMs\":null}");
+    return;
+  }
+  char json[96];
+  snprintf(json, sizeof(json), "{\"version\":2,\"bpm\":%d,\"beat\":%lu,\"ageMs\":%lu}",
+           bridgeReading.bpm, static_cast<unsigned long>(bridgeReading.beatAt), static_cast<unsigned long>(ageMs));
+  server.send(200, "application/json", json);
+}
+
 void setup() {
   Serial.begin(115200);
   delay(500);
@@ -222,9 +301,9 @@ void setup() {
   if (!LittleFS.begin()) {
     Serial.println("LittleFS mount failed");
     Serial.println("Upload the filesystem with: platformio run --target uploadfs");
-    return;
+  } else {
+    Serial.println("LittleFS mounted");
   }
-  Serial.println("LittleFS mounted");
 
   Serial.println("Connecting to Wi-Fi...");
 #if USE_STATIC_IP
@@ -232,28 +311,27 @@ void setup() {
     Serial.println("Static IP configuration failed");
   }
 #endif
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(false);
   WiFi.begin(ssid, password);
+  lastWifiAttempt = millis();
   // ESP32 は既定で Wi-Fi のモデムスリープが有効で、AP の DTIM 間隔に応じて
   // 応答が数百ms〜数秒ばらつく。実測で / の取得が 1.3 秒 / 11 秒 / タイムアウトと
   // 暴れていたのはこれが原因(その間 ESP32 側は req/s=0 で完全に暇だった)。
   // 常時給電なので消費電力より応答性を優先する。
   WiFi.setSleep(false);
-  Serial.print("Connecting");
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
-    Serial.print(".");
-  }
-  Serial.println();
-  Serial.print("接続完了! このアドレスをブラウザで開いてください → http://");
-  Serial.println(WiFi.localIP());
-
   server.on("/", handleRoot);
   server.on("/data", handleData);
-  server.begin();
+  if (sizeof(HEARTBEAT_TOKEN) - 1 >= 24) {
+    const char* headers[] = {"Authorization"};
+    server.collectHeaders(headers, 1);
+    server.on("/bpm", HTTP_GET, handleBpm);
+  }
 }
 
 void loop() {
-  server.handleClient();
+  maintainNetwork();
+  if (listeningAddress != NO_ADDRESS) server.handleClient();
   samplePulse();  // 通信の有無にかかわらず拍を追い続ける
   reportDiagnostics();
 }
